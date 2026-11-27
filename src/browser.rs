@@ -17,6 +17,8 @@ pub enum Action {
         executable: String,
         proxy: SocketAddr,
         url: String,
+        /// Project CA public-key pin; trusted only inside the launched profile.
+        ca_spki: String,
     },
     Stop,
 }
@@ -54,6 +56,7 @@ impl Service {
                         executable,
                         proxy,
                         url,
+                        ca_spki,
                     }) => {
                         if running.is_some() {
                             let _ = messages.try_send(
@@ -62,7 +65,7 @@ impl Service {
                             );
                             continue;
                         }
-                        match launch(&executable, proxy, &url) {
+                        match launch(&executable, proxy, &url, &ca_spki) {
                             Ok(instance) => {
                                 running = Some(instance);
                                 let _ = messages.try_send(
@@ -154,8 +157,16 @@ fn executable(custom: &str) -> Result<PathBuf, String> {
     }
     Err("Chromium/Chrome was not found. Enter its executable path in the Browser tab.".into())
 }
-pub fn arguments(proxy: SocketAddr, profile: &Path, url: &str) -> Vec<std::ffi::OsString> {
+pub fn arguments(
+    proxy: SocketAddr,
+    profile: &Path,
+    url: &str,
+    ca_spki: &str,
+) -> Vec<std::ffi::OsString> {
     vec![
+        // Like Burp's browser: accept the project CA here only, never via the OS trust store.
+        // Chromium honours this flag only together with --user-data-dir.
+        format!("--ignore-certificate-errors-spki-list={ca_spki}").into(),
         format!("--proxy-server=http://{proxy}").into(),
         "--proxy-bypass-list=<-loopback>".into(),
         format!("--user-data-dir={}", profile.display()).into(),
@@ -167,9 +178,12 @@ pub fn arguments(proxy: SocketAddr, profile: &Path, url: &str) -> Vec<std::ffi::
         url.into(),
     ]
 }
-fn launch(custom: &str, proxy: SocketAddr, url: &str) -> Result<Instance, String> {
+fn launch(custom: &str, proxy: SocketAddr, url: &str, ca_spki: &str) -> Result<Instance, String> {
     if !proxy.ip().is_loopback() || proxy.port() == 0 {
         return Err("wait until the loopback proxy is listening".into());
+    }
+    if ca_spki.is_empty() || ca_spki.contains([',', ' ']) {
+        return Err("open a project first; its CA is needed for HTTPS".into());
     }
     if url != "about:blank" {
         let uri: http::Uri = url
@@ -195,7 +209,7 @@ fn launch(custom: &str, proxy: SocketAddr, url: &str) -> Result<Instance, String
     };
     builder.create(&profile).map_err(|e| e.to_string())?;
     let mut command = Command::new(browser);
-    command.args(arguments(proxy, &profile, url));
+    command.args(arguments(proxy, &profile, url, ca_spki));
     // Some distro wrappers force Wayland. Respect an explicitly X11-only session.
     if cfg!(target_os = "linux")
         && std::env::var_os("WAYLAND_DISPLAY").is_none()
@@ -251,6 +265,7 @@ mod tests {
                 executable: "/this-browser-does-not-exist/httpied-test".into(),
                 proxy: "127.0.0.1:8080".parse().unwrap(),
                 url: "about:blank".into(),
+                ca_spki: "pin".into(),
             })
             .unwrap();
         let message = rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -258,19 +273,19 @@ mod tests {
         service.shutdown();
     }
     #[test]
-    fn launch_arguments_keep_sandbox_and_certificate_checks() {
+    fn launch_arguments_keep_sandbox_and_pin_only_the_project_ca() {
         let args = arguments(
             "127.0.0.1:8080".parse().unwrap(),
             Path::new("profile with spaces"),
             "http://localhost/",
+            "pin=",
         );
         assert!(args.contains(&"--proxy-bypass-list=<-loopback>".into()));
         assert!(args.contains(&"--user-data-dir=profile with spaces".into()));
-        assert!(
-            !args
-                .iter()
-                .any(|arg| arg.to_string_lossy().contains("no-sandbox")
-                    || arg.to_string_lossy().contains("ignore-certificate"))
-        );
+        assert!(args.contains(&"--ignore-certificate-errors-spki-list=pin=".into()));
+        assert!(!args.iter().any(|arg| {
+            let arg = arg.to_string_lossy();
+            arg.contains("no-sandbox") || arg == "--ignore-certificate-errors"
+        }));
     }
 }

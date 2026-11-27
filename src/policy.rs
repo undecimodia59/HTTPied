@@ -51,6 +51,8 @@ impl Policy {
         response: bool,
     ) -> Result<(Vec<u8>, usize), String> {
         let url = url::Url::parse(target).map_err(|e| e.to_string())?;
+        // Bounds growth from replacements; unchanged input is never rejected.
+        let limit = bytes.len().max(128 * 1024);
         let mut result = bytes.to_vec();
         let mut changes = 0;
         for rule in &self.rules {
@@ -75,12 +77,12 @@ impl Policy {
                 out.extend_from_slice(rule.replace.as_bytes());
                 rest = &rest[at + find.len()..];
                 changes += 1;
-                if out.len() > 128 * 1024 {
+                if out.len() > limit {
                     return Err("Rewrite output exceeds 128 KiB".into());
                 }
             }
             out.extend_from_slice(rest);
-            if out.len() > 128 * 1024 {
+            if out.len() > limit {
                 return Err("Rewrite output exceeds 128 KiB".into());
             }
             result = out;

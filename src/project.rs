@@ -59,6 +59,9 @@ pub enum Command {
     InstallTrust {
         test_home: Option<PathBuf>,
     },
+    RemoveTrust {
+        test_home: Option<PathBuf>,
+    },
     Purge,
     Result(crate::jobs::Record),
     ExportResults {
@@ -150,9 +153,6 @@ pub enum Reply {
         max_id: u64,
         total: u64,
     },
-    Stored {
-        total: u64,
-    },
     Message(String),
     Error(String),
 }
@@ -207,10 +207,7 @@ impl Service {
                 };
                 let reply = outcome.unwrap_or_else(Reply::Error);
                 // Capture acknowledgements can be coalesced. Failures/detail results must be delivered.
-                if matches!(
-                    reply,
-                    Reply::Stored { .. } | Reply::Saved | Reply::LogWrite(Ok(()))
-                ) {
+                if matches!(reply, Reply::Saved | Reply::LogWrite(Ok(()))) {
                     let _ = results.try_send(reply);
                 } else {
                     let mut reply = reply;
@@ -700,18 +697,19 @@ impl Project {
             if filter.descending { "DESC" } else { "ASC" },
             if filter.descending { "DESC" } else { "ASC" }
         );
+        // Same row classes as HistoryFilter::matches; both paths use it.
+        let mut condition = if filter.errors_only {
+            "method<>'ERROR' AND status>=400"
+        } else if !filter.show_tunnels {
+            "method NOT IN ('CONNECT','ERROR')"
+        } else {
+            "method<>'ERROR'"
+        }
+        .to_owned();
+        if !filter.show_ws {
+            condition.push_str(" AND method<>'WS' AND COALESCE(json_extract(meta,'$.Exchange.protocol'),'')<>'WebSocket handshake'");
+        }
         if plain {
-            let mut condition = if filter.errors_only {
-                "method<>'ERROR' AND status>=400"
-            } else if !filter.show_tunnels {
-                "method NOT IN ('CONNECT','ERROR')"
-            } else {
-                "method<>'ERROR'"
-            }
-            .to_owned();
-            if !filter.show_ws {
-                condition.push_str(" AND method<>'WS' AND COALESCE(json_extract(meta,'$.Exchange.protocol'),'')<>'WebSocket handshake'");
-            }
             let total = self
                 .db()
                 .query_row(
@@ -741,8 +739,38 @@ impl Project {
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok((total, rows));
         }
+        // A cheap SQL superset of the Rust filter below, so only candidate rows are parsed.
+        // Tunnels ignore method/status filters, so they pass those clauses.
+        let mut values = Vec::new();
+        if !filter.method.is_empty() {
+            values.push(filter.method.to_ascii_lowercase());
+            // Plain lower() on purpose: `= ? COLLATE NOCASE` inside this OR gave wrong results here.
+            condition.push_str(&format!(
+                " AND (lower(method)=?{} OR method='CONNECT')",
+                values.len()
+            ));
+        }
+        if !filter.status.is_empty() {
+            values.push(filter.status.clone());
+            condition.push_str(&format!(
+                " AND (substr(CAST(status AS TEXT),1,length(?{0}))=?{0} OR method='CONNECT')",
+                values.len()
+            ));
+        }
+        // shortcut: SQLite lower() is ASCII-only, so non-ASCII text skips the prefilter.
+        if !filter.text.is_empty() && filter.text.is_ascii() {
+            values.push(filter.text.to_ascii_lowercase());
+            condition.push_str(&format!(" AND instr(lower(CASE method WHEN 'WS' THEN target||' '||COALESCE(json_extract(meta,'$.WebSocket.kind'),'') WHEN 'CONNECT' THEN target ELSE method||' '||target||' '||status||' '||COALESCE(json_extract(meta,'$.Exchange.response_mime'),'') END),?{})>0", values.len()));
+        }
+        let query = query.replacen(
+            " FROM captures ORDER BY",
+            &format!(" FROM captures WHERE {condition} ORDER BY"),
+            1,
+        );
         let mut statement = self.db().prepare(&query).map_err(|e| e.to_string())?;
-        let mut cursor = statement.query([]).map_err(|e| e.to_string())?;
+        let mut cursor = statement
+            .query(rusqlite::params_from_iter(&values))
+            .map_err(|e| e.to_string())?;
         let mut count = 0;
         let mut rows = Vec::new();
         while let Some(row) = cursor.next().map_err(|e| e.to_string())? {
@@ -803,6 +831,9 @@ impl Project {
                 &self.path,
                 test_home.as_deref(),
             ))),
+            Command::RemoveTrust { test_home } => {
+                Ok(Reply::Trust(crate::trust::remove(test_home.as_deref())))
+            }
             Command::Purge => {
                 self.db().execute_batch("BEGIN IMMEDIATE; DELETE FROM captures; DELETE FROM results; DELETE FROM campaign_results; DELETE FROM campaign_runs; COMMIT; PRAGMA wal_checkpoint(TRUNCATE); VACUUM;").map_err(|e|e.to_string())?;
                 let logs: u64 = self
@@ -1073,10 +1104,9 @@ impl Project {
                 Ok(Reply::StateSaved(self.state.replays.clone()))
             }
             Command::Store { id, event } => {
+                // The UI counts captures itself; a COUNT(*) per capture grows with the project.
                 self.store(id, &event)?;
-                Ok(Reply::Stored {
-                    total: self.total()?,
-                })
+                Ok(Reply::Saved)
             }
             Command::Page {
                 offset,
@@ -1139,7 +1169,7 @@ impl Project {
                 let mut output = std::io::BufWriter::new(file);
                 use std::io::Write;
                 if format == "har" {
-                    output.write_all(b"{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"HTTPied\",\"version\":\"0.1.0\"},\"entries\":[").map_err(|e|e.to_string())?;
+                    write!(output, "{{\"log\":{{\"version\":\"1.2\",\"creator\":{{\"name\":\"HTTPied\",\"version\":\"{}\"}},\"entries\":[", env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
                 }
                 let mut first = true;
                 for id in captures {
@@ -1633,6 +1663,66 @@ mod tests {
         };
         assert_eq!(total, 1);
         assert_eq!(rows[0].index, 259);
+    }
+    #[test]
+    fn sql_prefilter_never_hides_rows_the_history_filter_accepts() {
+        let project = Project::open(PathBuf::new(), true, true, "Prefilter".into()).unwrap();
+        let mut events = [
+            fixture(),
+            crate::interchange::raw(
+                b"POST https://API.example.test/Login HTTP/1.1\r\nHost: API.example.test\r\n\r\n",
+            )
+            .unwrap(),
+            Event::Tunnel {
+                authority: "tunnel.example.test:443".into(),
+                uploaded: 1,
+                downloaded: 2,
+            },
+            Event::WebSocket {
+                connection: 1,
+                target: "ws://example.test/socket".into(),
+                direction: "server → client".into(),
+                kind: "Text".into(),
+                payload: vec![],
+                total: 0,
+                truncated: false,
+                closed: false,
+            },
+        ];
+        if let Event::Exchange(e) = &mut events[1] {
+            e.response_status = 201;
+            e.response_mime = "application/json".into();
+        }
+        for (id, event) in events.iter().enumerate() {
+            project.store(id as u64 + 1, event).unwrap();
+        }
+        let filters = [
+            ("get", "", ""),
+            ("ws", "", ""),
+            ("", "20", ""),
+            ("", "", "post https://api"),
+            ("", "", "201 APPLICATION"),
+            ("", "", "socket text"),
+            ("", "", "tunnel."),
+            ("post", "2", "login"),
+        ];
+        for (method, status, text) in filters {
+            for show_tunnels in [false, true] {
+                let filter = HistoryFilter {
+                    method: method.into(),
+                    status: status.into(),
+                    text: text.into(),
+                    show_tunnels,
+                    ..Default::default()
+                };
+                let expected = events.iter().filter(|e| filter.matches(e, &[])).count() as u64;
+                assert_eq!(
+                    project.page(0, &filter, &[]).unwrap().0,
+                    expected,
+                    "{method}/{status}/{text}/{show_tunnels}"
+                );
+            }
+        }
     }
     fn fixture() -> Event {
         crate::interchange::raw(

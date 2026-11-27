@@ -241,6 +241,10 @@ pub fn import_har(bytes: &[u8]) -> Result<Vec<Event>, String> {
                 for h in headers {
                     let name = h["name"].as_str().ok_or("Invalid HAR header")?;
                     let value = h["value"].as_str().ok_or("Invalid HAR value")?;
+                    // HTTP/2 entries list :method/:authority/...; HTTP/1.1 carries them elsewhere.
+                    if name.starts_with(':') {
+                        continue;
+                    }
                     if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
                         return Err("HAR header injection".into());
                     }
@@ -359,6 +363,19 @@ pub fn import_har(bytes: &[u8]) -> Result<Vec<Event>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chrome_http2_har_pseudo_headers_are_skipped() {
+        let har = json!({"log":{"entries":[{"request":{"method":"GET","url":"https://example.test/p?q=1",
+            "headers":[{"name":":authority","value":"example.test"},{"name":":method","value":"GET"},
+                {"name":"accept","value":"*/*"}]},"response":{"status":200,"headers":[]}}]}});
+        let events = import_har(&serde_json::to_vec(&har).unwrap()).unwrap();
+        let Event::Exchange(e) = &events[0] else {
+            panic!()
+        };
+        let request = String::from_utf8_lossy(&e.original.0);
+        assert!(request.starts_with("GET https://example.test/p?q=1 HTTP/1.1\r\n"));
+        assert!(request.contains("accept: */*") && !request.contains(":authority"));
+    }
     #[test]
     fn har_roundtrip_keeps_binary_payloads_and_decodes_response_framing() {
         let Event::Exchange(mut exchange)=raw(b"POST https://example.test/a HTTP/1.1\r\nHost: example.test\r\nContent-Length: 2\r\n\r\n\xff\x00").unwrap() else {panic!()};

@@ -7,19 +7,27 @@ use tokio::sync::{mpsc, watch};
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = Config::default();
     let mut headless = false;
-    #[cfg(feature = "tls-spike")]
-    let (mut tls_authority, mut ca_out, mut upstream_ca) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => headless = true,
             #[cfg(feature = "tls-spike")]
-            "--tls-intercept" => tls_authority = Some(args.next().ok_or("missing TLS authority")?),
-            #[cfg(feature = "tls-spike")]
-            "--tls-ca-out" => ca_out = Some(args.next().ok_or("missing CA output path")?),
-            #[cfg(feature = "tls-spike")]
-            "--tls-upstream-ca" => {
-                upstream_ca = Some(args.next().ok_or("missing upstream CA DER path")?)
+            "--ca-dir" => {
+                // Same persistent CA as a desktop project; created on first use.
+                let dir =
+                    std::path::PathBuf::from(args.next().ok_or("--ca-dir requires a directory")?);
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder.create(&dir)?;
+                config.ca = Some(std::sync::Arc::new(httpied::authority::Authority::open(
+                    &dir,
+                )?));
+                eprintln!(
+                    "HTTPS interception enabled; trust {} in the client",
+                    dir.join("ca.pem").display()
+                );
             }
             "--http-timeout-secs" => {
                 config.total_timeout =
@@ -42,14 +50,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--help" | "-h" => {
                 println!(
-                    "httpied [--headless] [--listen 127.0.0.1:8080]\nHTTP/1.1 proxy; CONNECT defaults to opaque passthrough."
+                    "httpied [--headless] [--listen 127.0.0.1:8080]\nHTTP/1.1 proxy; without --ca-dir, CONNECT is opaque passthrough."
                 );
                 println!(
                     "--http-timeout-secs N (default 120)  --idle-timeout-secs N (default 10)  --capture-mib N (default 1, max 16)"
                 );
                 #[cfg(feature = "tls-spike")]
                 println!(
-                    "TLS experiment: --tls-intercept HOST:PORT --tls-ca-out NEW_PUBLIC_CA.der [--tls-upstream-ca CA.der]"
+                    "--ca-dir DIR  decrypt HTTPS with the CA in DIR (ca.pem, ca.key.pem; created if missing)"
                 );
                 return Ok(());
             }
@@ -62,32 +70,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         || config.idle_timeout.as_secs() > 86400
     {
         return Err("timeouts must be between 1 and 86400 seconds".into());
-    }
-    #[cfg(feature = "tls-spike")]
-    {
-        if let Some(authority) = tls_authority {
-            use tokio_rustls::rustls::{RootCertStore, pki_types::CertificateDer};
-            let path = ca_out.ok_or("--tls-intercept requires --tls-ca-out (public DER only)")?;
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            if let Some(path) = upstream_ca {
-                roots.add(CertificateDer::from(std::fs::read(path)?))?;
-            }
-            let tls = httpied::tls::Intercept::new(authority, roots)?;
-            use std::io::Write;
-            let mut output = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)?;
-            output.write_all(tls.ca_der.as_ref())?;
-            eprintln!(
-                "TLS_INTERCEPT enabled for {}; ephemeral CA public DER exported",
-                tls.authority
-            );
-            config.tls = Some(std::sync::Arc::new(tls));
-        } else if ca_out.is_some() || upstream_ca.is_some() {
-            return Err("TLS CA options require --tls-intercept".into());
-        }
     }
     let (tx, rx) = mpsc::channel(64);
     tracing::info!(headless,listen=%config.listen,"application starting");

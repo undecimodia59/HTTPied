@@ -22,15 +22,18 @@ pub fn build(destination: &str, draft: &str, repair_length: bool) -> io::Result<
     if authority.as_str().contains('@') {
         return Err(invalid("destination userinfo is unsupported"));
     }
-    let (head, body) = if let Some((head, body)) = draft.split_once("\r\n\r\n") {
-        (head.replace("\r\n", "\n"), body)
-    } else if let Some((head, body)) = draft.split_once("\n\n") {
-        (head.replace("\r\n", "\n"), body)
-    } else {
-        return Err(invalid(
-            "request needs a blank line between headers and body",
-        ));
+    // The first blank line ends the head, whichever line ending it uses; the body may contain either.
+    let (at, separator) = match (draft.find("\r\n\r\n"), draft.find("\n\n")) {
+        (Some(crlf), Some(lf)) if lf < crlf => (lf, 2),
+        (Some(crlf), _) => (crlf, 4),
+        (None, Some(lf)) => (lf, 2),
+        (None, None) => {
+            return Err(invalid(
+                "request needs a blank line between headers and body",
+            ));
+        }
     };
+    let (head, body) = (draft[..at].replace("\r\n", "\n"), &draft[at + separator..]);
     let mut lines = head.lines();
     let first = lines
         .next()
@@ -142,5 +145,18 @@ mod tests {
         assert!(text.contains("Content-Length: 2\r\n"));
         assert!(text.contains("X-A: one\r\nX-A: two"));
         assert!(build("http://a", "GET http://b/ HTTP/1.1\n\n", true).is_err());
+    }
+    #[test]
+    fn lf_head_with_crlf_body_splits_at_the_first_blank_line() {
+        let body = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nvalue\r\n--b--\r\n";
+        let wire = build(
+            "http://localhost",
+            &format!("POST /u HTTP/1.1\nContent-Type: multipart/form-data; boundary=b\n\n{body}"),
+            true,
+        )
+        .unwrap();
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.ends_with(&format!("\r\n\r\n{body}")));
+        assert!(text.contains(&format!("Content-Length: {}\r\n", body.len())));
     }
 }

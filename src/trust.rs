@@ -1,4 +1,5 @@
-//! Explicit operator-requested automatic current-user certificate setup. Never installs private keys.
+//! Explicit, operator-requested current-user CA install/removal for browsers other than the
+//! launched one (which pins the CA instead). Never installs private keys.
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -8,7 +9,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct Status {
     pub store: String,
-    pub fingerprint: String,
+    pub detail: String,
 }
 fn run(mut command: Command) -> Result<(), String> {
     use std::io::Read;
@@ -26,7 +27,8 @@ fn run(mut command: Command) -> Result<(), String> {
             Ok(None) => {}
             Err(error) => break Err(error.to_string()),
         }
-        if start.elapsed() > Duration::from_secs(5) {
+        // Windows asks the user to confirm Root store changes; leave time to click.
+        if start.elapsed() > Duration::from_secs(60) {
             break Err("Certificate setup timed out".into());
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -76,7 +78,7 @@ pub fn install(project: &Path, test_home: Option<&Path>) -> Result<Status, Strin
         run(command)?;
         Ok(Status {
             store: "Windows CurrentUser Root".into(),
-            fingerprint,
+            detail: format!("Installed SHA-256 {fingerprint}"),
         })
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -86,13 +88,80 @@ pub fn install(project: &Path, test_home: Option<&Path>) -> Result<Status, Strin
     }
 }
 #[cfg(target_os = "linux")]
-fn install_nss(home: &Path, certificate: &Path, fingerprint: &str) -> Result<Status, String> {
+fn nss_database(home: &Path) -> PathBuf {
     let legacy = home.join(".pki/nssdb");
-    let database = if legacy.join("cert9.db").exists() {
+    if legacy.join("cert9.db").exists() {
         legacy
     } else {
         home.join(".local/share/pki/nssdb")
-    };
+    }
+}
+/// Removes every CA this app installed for the current user, including ones older versions
+/// added automatically for each (temporary) project.
+pub fn remove(test_home: Option<&Path>) -> Result<Status, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = test_home
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .ok_or("Cannot locate current user's home for Chromium trust")?;
+        let database = nss_database(&home);
+        if !database.join("cert9.db").exists() {
+            return Ok(Status {
+                store: database.display().to_string(),
+                detail: "No HTTPied CA installed".into(),
+            });
+        }
+        let location = format!("sql:{}", database.display());
+        let listed = Command::new("certutil")
+            .args(["-L", "-d", &location])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Certificate removal: {e}"))?;
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        // Lines are "<nickname>   <trust flags>"; our nicknames are "HTTPied <sha256 hex>".
+        let nicknames: Vec<&str> = listed
+            .lines()
+            .filter_map(|line| line.strip_prefix("HTTPied ")?.split_whitespace().next())
+            .filter(|hash| hash.len() == 64)
+            .collect();
+        for hash in &nicknames {
+            let mut command = Command::new("certutil");
+            command.args(["-D", "-d", &location, "-n", &format!("HTTPied {hash}")]);
+            run(command)?;
+        }
+        Ok(Status {
+            store: database.display().to_string(),
+            detail: format!("Removed {} HTTPied CA(s)", nicknames.len()),
+        })
+    }
+    #[cfg(windows)]
+    {
+        if test_home.is_some() {
+            return Err("Isolated NSS test trust is only available on Linux".into());
+        }
+        let executable = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .ok_or("Cannot locate Windows certificate utility")?
+            .join("System32/certutil.exe");
+        let mut command = Command::new(executable);
+        // Matches the subject CN every project CA uses.
+        command.args(["-user", "-delstore", "Root", "HTTPied project CA"]);
+        run(command)?;
+        Ok(Status {
+            store: "Windows CurrentUser Root".into(),
+            detail: "Removed HTTPied CAs".into(),
+        })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = test_home;
+        Err("Automatic CA trust supports Linux and Windows".into())
+    }
+}
+#[cfg(target_os = "linux")]
+fn install_nss(home: &Path, certificate: &Path, fingerprint: &str) -> Result<Status, String> {
+    let database = nss_database(home);
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     use std::os::unix::fs::DirBuilderExt;
@@ -112,7 +181,7 @@ fn install_nss(home: &Path, certificate: &Path, fingerprint: &str) -> Result<Sta
     run(command)?;
     Ok(Status {
         store: database.display().to_string(),
-        fingerprint: fingerprint.into(),
+        detail: format!("Installed SHA-256 {fingerprint}"),
     })
 }
 #[cfg(all(test, feature = "tls-spike", target_os = "linux"))]
@@ -132,7 +201,7 @@ mod tests {
         let home = path.join("home");
         let first = install(&project, Some(&home)).unwrap();
         let second = install(&project, Some(&home)).unwrap();
-        assert_eq!(first.fingerprint, second.fingerprint);
+        assert_eq!(first.detail, second.detail);
         let listed = Command::new("certutil")
             .args(["-L", "-d", &format!("sql:{}", first.store)])
             .output()
@@ -140,6 +209,15 @@ mod tests {
         let listed = String::from_utf8_lossy(&listed.stdout);
         assert_eq!(listed.matches("HTTPied ").count(), 1);
         assert!(listed.contains("C,,"));
+        assert_eq!(
+            remove(Some(&home)).unwrap().detail,
+            "Removed 1 HTTPied CA(s)"
+        );
+        let listed = Command::new("certutil")
+            .args(["-L", "-d", &format!("sql:{}", first.store)])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&listed.stdout).contains("HTTPied "));
         std::fs::remove_dir_all(path).unwrap();
     }
 }

@@ -326,7 +326,7 @@ impl Spike {
                     self.coder.restore(&self.features.state.coder_workspace);
                     self.attack.workspace = self.features.state.attack_workspace.clone();
                     self.project_command(Command::CampaignList);
-                    self.install_trust();
+                    self.workflow.ca_spki = ca.spki.clone();
                     if let Some(policy) = &self.features.policy {
                         policy.send_replace(std::sync::Arc::new(crate::policy::Policy::from(
                             &self.features.state,
@@ -429,7 +429,6 @@ impl Spike {
                         self.features.message = "Capture exceeds the memory limit".into();
                     }
                 }
-                Reply::Stored { total } => self.features.total = total,
                 Reply::Imported {
                     count,
                     max_id,
@@ -447,7 +446,6 @@ impl Spike {
                 Reply::Trust(result) => {
                     tracing::info!(outcome=?result,"project CA trust setup completed");
                     self.features.trust_pending = false;
-                    self.workflow.trust_ready = result.is_ok();
                     if let Err(error) = &result {
                         self.features.message = error.clone();
                     } else {
@@ -931,10 +929,13 @@ impl Spike {
             self.features.history_dialog = None;
         }
     }
-    pub(super) fn install_trust(&mut self) {
+    pub(super) fn install_trust(&mut self, remove: bool) {
         self.features.trust_pending = true;
-        self.project_command(Command::InstallTrust {
-            test_home: std::env::var_os("HTTPIED_TEST_TRUST_HOME").map(PathBuf::from),
+        let test_home = std::env::var_os("HTTPIED_TEST_TRUST_HOME").map(PathBuf::from);
+        self.project_command(if remove {
+            Command::RemoveTrust { test_home }
+        } else {
+            Command::InstallTrust { test_home }
         });
     }
     pub(super) fn feature_tab(&mut self, ui: &mut egui::Ui) {

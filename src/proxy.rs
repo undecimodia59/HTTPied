@@ -18,8 +18,6 @@ pub struct Config {
     pub events: Option<mpsc::Sender<Event>>,
     #[cfg(feature = "tls-spike")]
     pub ca: Option<std::sync::Arc<crate::authority::Authority>>,
-    #[cfg(feature = "tls-spike")]
-    pub tls: Option<std::sync::Arc<crate::tls::Intercept>>,
     pub listen: SocketAddr,
     pub max_connections: usize,
     pub max_header: usize,
@@ -39,8 +37,6 @@ impl Default for Config {
             events: None,
             #[cfg(feature = "tls-spike")]
             ca: None,
-            #[cfg(feature = "tls-spike")]
-            tls: None,
             listen: "127.0.0.1:8080".parse().unwrap(),
             max_connections: 32,
             max_header: 32 * 1024,
@@ -222,7 +218,7 @@ async fn intercept_request(
             );
             let mut wire = format!("{method} {target} HTTP/1.1\r\n").into_bytes();
             wire.extend_from_slice(&bytes[first + 2..]);
-            // Header/body edits must explicitly supply a correct Content-Length.
+            let wire = fix_length(wire)?;
             let edited = prepare(&mut std::io::Cursor::new(wire), cfg).await?;
             if edited.authority != prepared.authority || edited.tunnel {
                 return Err(invalid("Rewrite cannot change destination"));
@@ -307,6 +303,30 @@ async fn intercept_request(
     }
     Ok(())
 }
+/// A rule may change the body length; reframe so the rewritten request still parses.
+fn fix_length(wire: Vec<u8>) -> io::Result<Vec<u8>> {
+    let end = wire
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| invalid("Rewritten request has no head"))?;
+    let (head, body) = (&wire[..end + 2], &wire[end + 4..]);
+    let mut out = Vec::with_capacity(wire.len() + 24);
+    let mut had_length = false;
+    for line in head.split_inclusive(|b| *b == b'\n') {
+        if line.len() > 15 && line[..15].eq_ignore_ascii_case(b"content-length:") {
+            had_length = true;
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+    if had_length || !body.is_empty() {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    Ok(out)
+}
+#[derive(Clone)]
 struct Prepared {
     bytes: Vec<u8>,
     parsed: ParsedMessage,
@@ -542,7 +562,7 @@ async fn forward(client: &mut TcpStream, cfg: &Config, mut p: Prepared) -> io::R
             client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
-            let prefixed = crate::tls::Prefixed {
+            let prefixed = crate::protocols::Prefix {
                 prefix: std::io::Cursor::new(p.outgoing),
                 socket: client,
             };
@@ -609,29 +629,11 @@ async fn forward(client: &mut TcpStream, cfg: &Config, mut p: Prepared) -> io::R
                 cfg,
                 Some(&mut downstream),
                 &mut false,
+                &mut false,
             )
             .await?;
             let _ = downstream.shutdown().await;
             return Ok(Event::Exchange(execution));
-        }
-        #[cfg(feature = "tls-spike")]
-        if let Some(tls) = &cfg.tls
-            && tls.authority == p.parsed.target
-        {
-            let (uploaded, downloaded) = tls
-                .bridge(
-                    client,
-                    upstream,
-                    p.outgoing,
-                    cfg.connect_timeout,
-                    cfg.tunnel_idle_timeout,
-                )
-                .await?;
-            return Ok(Event::InterceptedTls {
-                authority: p.parsed.target,
-                uploaded,
-                downloaded,
-            });
         }
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -666,7 +668,16 @@ async fn forward(client: &mut TcpStream, cfg: &Config, mut p: Prepared) -> io::R
         return crate::protocols::websocket(client, transport, p.bytes, p.parsed, cfg).await;
     }
     let mut started = false;
-    match http_exchange(p, transport.as_mut(), cfg, Some(client), &mut started).await {
+    match http_exchange(
+        p,
+        transport.as_mut(),
+        cfg,
+        Some(client),
+        &mut started,
+        &mut false,
+    )
+    .await
+    {
         Ok(execution) => Ok(Event::Exchange(execution)),
         Err(error) => {
             if started {
@@ -772,29 +783,43 @@ async fn connect(p: &Prepared, cfg: &Config) -> io::Result<TcpStream> {
 
 /// Bypasses manual interception. Destination must already be explicit in an absolute request.
 pub async fn execute(bytes: Vec<u8>, cfg: &Config) -> io::Result<WireExecution> {
-    execute_mode(bytes, cfg, false).await
+    execute_stream(bytes, cfg, false, None, None).await
 }
-pub(crate) async fn execute_mode(
-    bytes: Vec<u8>,
-    cfg: &Config,
-    manual: bool,
-) -> io::Result<WireExecution> {
-    execute_on(bytes, cfg, manual, None).await
+/// Idle keep-alive upstream connections shared by the streams of one HTTP/2 client connection.
+pub(crate) type Pool = std::sync::Mutex<Vec<Box<dyn crate::Transport>>>;
+const POOL_SIZE: usize = 16;
+/// Drops the `Connection: close` that `prepare` appends, so the origin may keep the connection.
+fn keep_alive(outgoing: &mut Vec<u8>) {
+    const CLOSE: &[u8] = b"Connection: close\r\n\r\n";
+    // The first match is the head's end: earlier text cannot contain an empty line.
+    if let Some(at) = outgoing.windows(CLOSE.len()).position(|w| w == CLOSE) {
+        outgoing.drain(at..at + CLOSE.len() - 2);
+    }
 }
-pub(crate) async fn execute_on(
-    bytes: Vec<u8>,
-    cfg: &Config,
-    manual: bool,
-    upstream: Option<Box<dyn crate::Transport>>,
-) -> io::Result<WireExecution> {
-    execute_stream(bytes, cfg, manual, upstream, None).await
+async fn open_upstream(p: &Prepared, cfg: &Config) -> io::Result<Box<dyn crate::Transport>> {
+    let upstream = connect(p, cfg).await?;
+    if !p.parsed.target.starts_with("https:") {
+        return Ok(Box::new(upstream));
+    }
+    #[cfg(feature = "tls-spike")]
+    {
+        let host = p.authority.host().trim_matches(['[', ']']).to_owned();
+        Ok(Box::new(if let Some(ca) = &cfg.ca {
+            ca.connect(&host, upstream, cfg.connect_timeout).await?
+        } else {
+            crate::authority::Authority::connect_public(&host, upstream, cfg.connect_timeout)
+                .await?
+        }))
+    }
+    #[cfg(not(feature = "tls-spike"))]
+    Err(invalid("HTTPS requires the tls-spike feature"))
 }
 pub(crate) async fn execute_stream(
     bytes: Vec<u8>,
     cfg: &Config,
     manual: bool,
-    upstream: Option<Box<dyn crate::Transport>>,
-    sink: Option<&mut dyn crate::Transport>,
+    pool: Option<&Pool>,
+    mut sink: Option<&mut dyn crate::Transport>,
 ) -> io::Result<WireExecution> {
     let mut cfg = cfg.clone();
     if !manual {
@@ -809,30 +834,41 @@ pub(crate) async fn execute_stream(
         if manual {
             intercept_request(&mut std::io::Cursor::new(Vec::new()), cfg, &mut p).await?;
         }
-        if let Some(mut upstream) = upstream {
-            return http_exchange(p, upstream.as_mut(), cfg, sink, &mut false).await;
+        let Some(pool) = pool else {
+            let mut upstream = open_upstream(&p, cfg).await?;
+            return http_exchange(p, upstream.as_mut(), cfg, sink, &mut false, &mut false).await;
+        };
+        keep_alive(&mut p.outgoing);
+        let pooled = pool.lock().map_err(|_| invalid("pool poisoned"))?.pop();
+        let (mut upstream, retry) = match pooled {
+            Some(upstream) => (upstream, true),
+            None => (open_upstream(&p, cfg).await?, false),
+        };
+        let (mut started, mut reusable) = (false, false);
+        let attempt = p.clone();
+        let mut result = http_exchange(
+            attempt,
+            upstream.as_mut(),
+            cfg,
+            sink.as_deref_mut().map(|s| s as &mut dyn crate::Transport),
+            &mut started,
+            &mut reusable,
+        )
+        .await;
+        // The origin may have closed an idle pooled connection; retry once on a fresh one,
+        // like browsers do, only if nothing reached the client yet.
+        if retry && result.is_err() && !started {
+            upstream = open_upstream(&p, cfg).await?;
+            result =
+                http_exchange(p, upstream.as_mut(), cfg, sink, &mut started, &mut reusable).await;
         }
-        let mut upstream = connect(&p, cfg).await?;
-        if p.parsed.target.starts_with("https:") {
-            #[cfg(feature = "tls-spike")]
-            {
-                let host = p.authority.host().trim_matches(['[', ']']).to_owned();
-                let mut tls = if let Some(ca) = &cfg.ca {
-                    ca.connect(&host, upstream, cfg.connect_timeout).await?
-                } else {
-                    crate::authority::Authority::connect_public(
-                        &host,
-                        upstream,
-                        cfg.connect_timeout,
-                    )
-                    .await?
-                };
-                return http_exchange(p, &mut tls, cfg, sink, &mut false).await;
+        if result.is_ok() && reusable {
+            let mut idle = pool.lock().map_err(|_| invalid("pool poisoned"))?;
+            if idle.len() < POOL_SIZE {
+                idle.push(upstream);
             }
-            #[cfg(not(feature = "tls-spike"))]
-            return Err(invalid("HTTPS requires the tls-spike feature"));
         }
-        http_exchange(p, &mut upstream, cfg, sink, &mut false).await
+        result
     })
     .await?
 }
@@ -842,6 +878,7 @@ async fn http_exchange(
     cfg: &Config,
     sink: Option<&mut dyn crate::Transport>,
     started: &mut bool,
+    reusable: &mut bool,
 ) -> io::Result<WireExecution> {
     tracing::debug!(authority=%p.authority,method=%p.parsed.method,target=%p.parsed.target,request_bytes=p.outgoing.len(),"upstream HTTP request write started");
     timeout(cfg.idle_timeout, upstream.write_all(&p.outgoing))
@@ -855,7 +892,7 @@ async fn http_exchange(
         })?
         .map_err(|error| phase_error("HTTP request write", p.authority.as_str(), error))?;
     tracing::debug!(authority=%p.authority,"upstream HTTP request sent; awaiting response");
-    receive_exchange(p, upstream, cfg, sink, started).await
+    receive_exchange(p, upstream, cfg, sink, started, reusable).await
 }
 async fn receive_exchange(
     p: Prepared,
@@ -863,6 +900,7 @@ async fn receive_exchange(
     cfg: &Config,
     sink: Option<&mut dyn crate::Transport>,
     started: &mut bool,
+    reusable: &mut bool,
 ) -> io::Result<WireExecution> {
     let response_offset_ms = p.started.elapsed().as_secs_f64() * 1000.0;
     let capture = timeout(
@@ -887,6 +925,7 @@ async fn receive_exchange(
         )
     })?
     .map_err(|error| phase_error("HTTP response transfer", &p.parsed.target, error))?;
+    *reusable = capture.reusable;
     let mime = response_mime(&capture.bytes);
     tracing::debug!(authority=%p.authority,status=capture.status,total_bytes=capture.total,captured_bytes=capture.bytes.len(),truncated=capture.truncated,elapsed_ms=p.started.elapsed().as_millis(),"upstream HTTP response completed");
     let mut execution = WireExecution {
@@ -964,25 +1003,7 @@ pub(crate) async fn stage_race(bytes: Vec<u8>, cfg: &Config) -> io::Result<Stage
         if p.tunnel {
             return Err(invalid("Race requests cannot use CONNECT"));
         }
-        let tcp = connect(&p, cfg).await?;
-        let mut transport: Box<dyn crate::Transport> = if p.parsed.target.starts_with("https:") {
-            #[cfg(feature = "tls-spike")]
-            {
-                let host = p.authority.host().trim_matches(['[', ']']);
-                Box::new(if let Some(ca) = &cfg.ca {
-                    ca.connect(host, tcp, cfg.connect_timeout).await?
-                } else {
-                    crate::authority::Authority::connect_public(host, tcp, cfg.connect_timeout)
-                        .await?
-                })
-            }
-            #[cfg(not(feature = "tls-spike"))]
-            {
-                return Err(invalid("HTTPS requires TLS support"));
-            }
-        } else {
-            Box::new(tcp)
-        };
+        let mut transport = open_upstream(&p, cfg).await?;
         let prefix = p
             .outgoing
             .len()
@@ -1017,6 +1038,7 @@ impl StagedRace {
                 self.transport.as_mut(),
                 &cfg,
                 None,
+                &mut false,
                 &mut false,
             )
             .await?;

@@ -39,7 +39,7 @@ impl Plan {
                 .ok_or("Payload product overflow")?,
         };
         if total > MAX_PAYLOADS {
-            return Err("Attack exceeds 1,000,000 requests".into());
+            return Err(format!("Attack exceeds {MAX_PAYLOADS} requests"));
         }
         Ok(Self {
             defaults: vec![String::new(); sources.len()],
@@ -82,10 +82,11 @@ impl Iterator for Plan {
         let mut values = self.defaults.clone();
         let mut index = self.index;
         match self.mode {
+            // Inactive Sniper positions keep their defaults exactly; only payloads are encoded.
             Mode::Sniper => {
                 for (slot, source) in self.sources.iter().enumerate() {
                     if index < source.len() {
-                        values[slot] = source.at(index)?;
+                        values[slot] = self.encode(&source.at(index)?);
                         break;
                     }
                     index -= source.len();
@@ -93,18 +94,18 @@ impl Iterator for Plan {
             }
             Mode::Pitchfork => {
                 for (slot, source) in self.sources.iter().enumerate() {
-                    values[slot] = source.at(index)?;
+                    values[slot] = self.encode(&source.at(index)?);
                 }
             }
             Mode::ClusterBomb => {
                 for (slot, source) in self.sources.iter().enumerate().rev() {
-                    values[slot] = source.at(index % source.len())?;
+                    values[slot] = self.encode(&source.at(index % source.len())?);
                     index /= source.len();
                 }
             }
         }
         self.index += 1;
-        Some(values.iter().map(|s| self.encode(s)).collect())
+        Some(values)
     }
 }
 #[cfg(test)]
@@ -128,6 +129,15 @@ mod tests {
         let sniper = Plan::new(sources, Mode::Sniper).unwrap();
         assert_eq!(sniper.len(), 5);
         assert_eq!(sniper.collect::<Vec<_>>()[2], vec!["", "1"]);
+    }
+    #[test]
+    fn sniper_defaults_are_not_prefixed_or_encoded() {
+        let mut plan = Plan::new(vec![source(&["x y"]), source(&["1"])], Mode::Sniper).unwrap();
+        plan.prefix = "'".into();
+        plan.encoding = Encoding::Url;
+        plan.defaults = vec!["a@b".into(), "keep me".into()];
+        assert_eq!(plan.next().unwrap(), vec!["%27x%20y", "keep me"]);
+        assert_eq!(plan.next().unwrap(), vec!["a@b", "%271"]);
     }
     #[test]
     fn rejects_excessive_product_before_generation() {

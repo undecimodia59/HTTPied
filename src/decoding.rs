@@ -37,7 +37,7 @@ fn read_limited(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
     }
     Ok(output)
 }
-fn unchunk(mut rest: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn unchunk(mut rest: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
     loop {
         let end = rest

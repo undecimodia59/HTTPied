@@ -1,8 +1,9 @@
 #![cfg(feature = "tls-spike")]
+//! The project CA path: upstream TLS is verified before CONNECT succeeds; the client must trust the CA.
 use httpied::{
+    authority::Authority,
     model::Event,
     proxy::{self, Config},
-    tls::Intercept,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -37,7 +38,6 @@ fn connector(cert: Option<CertificateDer<'static>>) -> TlsConnector {
     TlsConnector::from(Arc::new(cfg))
 }
 
-const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
 
 async fn scenario(case: &str) {
@@ -79,15 +79,25 @@ async fn scenario_inner(case: &str) {
     } else {
         Some(cert.der().clone())
     });
-    let identity = Intercept::new(authority.clone(), upstream_roots).unwrap();
+    let request = format!("GET / HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_der = ca.self_signed(&ca_key).unwrap().der().clone();
+    let identity = Authority::with_roots(
+        rcgen::Issuer::new(ca, ca_key),
+        ca_der.clone(),
+        upstream_roots,
+    )
+    .unwrap();
     let downstream = connector(if case == "untrusted-client" {
         None
     } else {
-        Some(identity.ca_der.clone())
+        Some(ca_der)
     });
     let cfg = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        tls: Some(Arc::new(identity)),
+        ca: Some(Arc::new(identity)),
         connect_timeout: Duration::from_millis(300),
         ..Config::default()
     };
@@ -105,12 +115,16 @@ async fn scenario_inner(case: &str) {
             return;
         }
         if let Ok(mut tls) = TlsAcceptor::from(Arc::new(server)).accept(socket).await {
-            let mut buf = vec![0; REQUEST.len()];
-            if tls.read_exact(&mut buf).await.is_ok() {
-                assert_eq!(buf, REQUEST);
-                tls.write_all(RESPONSE).await.unwrap();
-                tls.shutdown().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                match tls.read_u8().await {
+                    Ok(byte) => head.push(byte),
+                    Err(_) => return,
+                }
             }
+            assert!(head.starts_with(b"GET / HTTP/1.1\r\n"));
+            tls.write_all(RESPONSE).await.unwrap();
+            tls.shutdown().await.unwrap();
         }
     });
     let mut socket = TcpStream::connect(addr).await.unwrap();
@@ -153,11 +167,10 @@ async fn scenario_inner(case: &str) {
                         stream.get_ref().1.alpn_protocol(),
                         Some(b"http/1.1".as_slice())
                     );
-                    stream.write_all(REQUEST).await.unwrap();
-                    let mut bytes = vec![0; RESPONSE.len()];
-                    stream.read_exact(&mut bytes).await.unwrap();
+                    stream.write_all(request.as_bytes()).await.unwrap();
+                    let mut bytes = Vec::new();
+                    stream.read_to_end(&mut bytes).await.unwrap();
                     assert_eq!(bytes, RESPONSE);
-                    stream.shutdown().await.unwrap();
                 }
                 Err(_) => assert!(["wrong-client-name", "untrusted-client"].contains(&case)),
             }
@@ -169,14 +182,10 @@ async fn scenario_inner(case: &str) {
             .unwrap()
             .unwrap();
         match event {
-            Event::InterceptedTls {
-                uploaded,
-                downloaded,
-                ..
-            } => {
+            Event::Exchange(exchange) => {
                 assert_eq!(case, "success");
-                assert_eq!(uploaded, REQUEST.len() as u64);
-                assert_eq!(downloaded, RESPONSE.len() as u64);
+                assert!(exchange.parsed.target.starts_with("https://127.0.0.1:"));
+                assert_eq!(exchange.response, RESPONSE);
             }
             Event::Error(error) => {
                 assert_ne!(case, "success", "{error}");
