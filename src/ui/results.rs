@@ -110,10 +110,10 @@ pub(super) fn table(
                             let cell = egui::Rect::from_min_size(
                                 rect.min + egui::vec2(*x, 0.0), egui::vec2(*span, rect.height()),
                             );
-                            let color = if *column == 7 && !record.error.is_empty() {
-                                ERROR
-                            } else {
-                                ui.visuals().text_color()
+                            let color = match *column {
+                                7 if !record.error.is_empty() => ERROR,
+                                3 => status_color(record.status, ui.visuals().text_color()),
+                                _ => ui.visuals().text_color(),
                             };
                             ui.painter().with_clip_rect(cell.intersect(ui.clip_rect())).text(
                                 cell.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER,

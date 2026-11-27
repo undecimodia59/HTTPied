@@ -699,11 +699,23 @@ impl Workflow {
                 "Intercept: OFF"
             };
             if ui
-                .add(egui::Button::new(label).fill(if enabled {
-                    egui::Color32::from_rgb(49, 65, 87)
+                .add(
+                    egui::Button::new(if enabled {
+                        egui::RichText::new(label).color(WARN).strong()
+                    } else {
+                        egui::RichText::new(label)
+                    })
+                    .fill(if enabled {
+                        egui::Color32::from_rgb(74, 58, 32)
+                    } else {
+                        SURFACE
+                    }),
+                )
+                .on_hover_text(if enabled {
+                    "Click to let all traffic flow"
                 } else {
-                    SURFACE
-                }))
+                    "Click to pause matching requests here"
+                })
                 .clicked()
             {
                 self.control.set_enabled(!enabled);
@@ -1400,7 +1412,27 @@ impl Spike {
         }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("HTTPied").size(17.0).strong());
+            if self.features.open {
+                ui.label(&self.features.state.name)
+                    .on_hover_text(&self.features.path);
+                if self.features.temporary {
+                    badge(ui, "Temporary · deleted on exit", WARN);
+                }
+            }
             muted(ui, &self.status);
+            // Paused traffic looks like a broken browser; keep the cause visible from every tab.
+            if self.workflow.control.enabled()
+                && ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("● Intercept on").color(WARN),
+                    ))
+                    .on_hover_text(
+                        "Matching requests pause until you forward them. Click to review.",
+                    )
+                    .clicked()
+            {
+                self.workflow.tab = Tab::Intercept;
+            }
             if let Some((_, tab, _)) = &self.workflow.active {
                 let tab = *tab;
                 if ui.link("Execution running →").clicked() {
@@ -1447,7 +1479,15 @@ impl Spike {
                 ),
                 (
                     Tab::History,
-                    format!("History  {}", self.history.entries.len()),
+                    // Saved captures, not just the rows kept in memory.
+                    format!(
+                        "History  {}",
+                        if self.features.open {
+                            self.features.total
+                        } else {
+                            self.history.entries.len() as u64
+                        }
+                    ),
                 ),
                 (Tab::Replay, "Replay".into()),
                 (Tab::Intruder, "Intruder".into()),

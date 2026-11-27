@@ -51,13 +51,13 @@ pub(super) struct Features {
     >,
     pub(super) path: String,
     name: String,
-    temporary: bool,
+    pub temporary: bool,
     busy: bool,
     pub importing: bool,
     pub(super) message: String,
     pub total: u64,
     offset: usize,
-    matches: u64,
+    pub matches: u64,
     preset_name: String,
     saved: String,
     changed: Option<Instant>,
@@ -586,59 +586,67 @@ impl Spike {
         }
     }
     pub(super) fn start_screen(&mut self, ui: &mut egui::Ui) {
+        // One column keeps the heading, fields and actions on the same left edge.
+        const WIDTH: f32 = 620.0;
         ui.add_space(70.0);
-        ui.vertical_centered(|ui| {
-            ui.heading("HTTPied");
-            ui.label("Open a project or start a new session.");
-            ui.add_space(24.0);
-        });
-        egui::Grid::new("project-start")
-            .min_col_width(150.0)
-            .show(ui, |ui| {
-                ui.label("Project name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.features.name)
-                        .char_limit(128)
-                        .min_size(egui::vec2(450.0, 20.0))
-                        .desired_width(450.0),
-                );
-                ui.end_row();
-                ui.label("Project directory");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.features.path)
-                        .char_limit(4096)
-                        .hint_text("Existing project folder, or a new folder to create")
-                        .min_size(egui::vec2(450.0, 20.0))
-                        .desired_width(450.0),
-                );
-                ui.end_row();
-            });
-        ui.add_space(16.0);
-        ui.add_enabled_ui(!self.features.busy, |ui| {
-            ui.horizontal(|ui| {
-                for (label, create, temporary) in [
-                    ("Open project", false, false),
-                    ("Create project", true, false),
-                    ("Temporary session", true, true),
-                ] {
-                    if ui.button(label).clicked() {
-                        self.features.busy = true;
-                        self.features.message.clear();
-                        self.project_command(Command::Open {
-                            path: PathBuf::from(&self.features.path),
-                            create,
-                            temporary,
-                            name: self.features.name.clone(),
-                        });
-                    }
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - WIDTH) / 2.0).max(0.0));
+            ui.vertical(|ui| {
+                ui.set_max_width(WIDTH);
+                ui.heading("HTTPied");
+                ui.label("Capture, replay and attack HTTP and HTTPS traffic.");
+                ui.add_space(20.0);
+                egui::Grid::new("project-start")
+                    .min_col_width(150.0)
+                    .show(ui, |ui| {
+                        ui.label("Project folder");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.features.path)
+                                .char_limit(4096)
+                                .hint_text("Existing project, or a new folder to create")
+                                .min_size(egui::vec2(450.0, 20.0))
+                                .desired_width(450.0),
+                        );
+                        ui.end_row();
+                        ui.label("Name for new project");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.features.name)
+                                .char_limit(128)
+                                .min_size(egui::vec2(450.0, 20.0))
+                                .desired_width(450.0),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(16.0);
+                ui.add_enabled_ui(!self.features.busy, |ui| {
+                    ui.horizontal(|ui| {
+                        for (label, create, temporary, hint) in [
+                            ("Open project", false, false, "Open the project in this folder"),
+                            ("Create project", true, false, "Create a saved project in this folder"),
+                            ("Temporary session", true, true, "Nothing is kept after you quit"),
+                        ] {
+                            if ui.button(label).on_hover_text(hint).clicked() {
+                                self.features.busy = true;
+                                self.features.message.clear();
+                                self.project_command(Command::Open {
+                                    path: PathBuf::from(&self.features.path),
+                                    create,
+                                    temporary,
+                                    name: self.features.name.clone(),
+                                });
+                            }
+                        }
+                        if self.features.busy {
+                            ui.spinner();
+                        }
+                    });
+                });
+                muted(ui, "Saved projects keep traffic, variables and Replay drafts. Temporary sessions are deleted on exit.");
+                if !self.features.message.is_empty() {
+                    ui.colored_label(ERROR, &self.features.message);
                 }
             });
         });
-        ui.label("Saved projects keep traffic, variables and Replay drafts. Temporary sessions are deleted on exit.");
-        if self.features.busy {
-            ui.spinner();
-        }
-        ui.colored_label(ERROR, &self.features.message);
     }
     pub(super) fn history_filters(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {

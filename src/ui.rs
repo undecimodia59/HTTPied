@@ -452,10 +452,12 @@ fn traffic_row(
             egui::Align2::LEFT_CENTER,
             value,
             egui::FontId::monospace(12.0),
-            if *column == SortColumn::Method {
-                ACCENT
-            } else {
-                ui.visuals().text_color()
+            match (*column, &entry.event) {
+                (SortColumn::Method, _) => ACCENT,
+                (SortColumn::Status, Event::Exchange(e)) => {
+                    status_color(e.response_status, ui.visuals().text_color())
+                }
+                _ => ui.visuals().text_color(),
             },
         );
     }
@@ -581,6 +583,12 @@ impl Spike {
                 event: event.clone(),
             });
             self.features.total += 1;
+            // Keep "first–last / matches" in step with live rows until the next page reload.
+            let mut filter = self.features.state.filter.clone();
+            filter.text = self.filter.clone();
+            if filter.matches(&event, &self.features.state.scope) {
+                self.features.matches += 1;
+            }
         }
         let auto_select = self.selected.is_none();
         self.history.push(event);
