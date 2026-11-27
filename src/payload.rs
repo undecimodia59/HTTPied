@@ -4,7 +4,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
 };
-pub const MAX_PAYLOADS: usize = 1_000_000;
+
+pub const MAX_PAYLOADS: usize = 100_000_000;
+pub const WORDLIST_MAX_SIZE: usize = 1024 * 1024 * 1024; // 1 GiB
+
 #[derive(Clone)]
 pub enum Payloads {
     Generated {
@@ -29,7 +32,7 @@ pub enum Payloads {
 impl Payloads {
     pub fn lines(values: Arc<Vec<String>>) -> io::Result<Self> {
         if values.is_empty() || values.len() > MAX_PAYLOADS {
-            return Err(io::Error::other("wordlist needs 1–1,000,000 lines"));
+            return Err(io::Error::other("wordlist needs 1–100,000,000 lines"));
         }
         if values.iter().any(|s| s.len() > 4096) {
             return Err(io::Error::other("a payload exceeds 4 KiB"));
@@ -53,7 +56,7 @@ impl Payloads {
         }
         let count = (first.abs_diff(last) as u128) / (step as u128) + 1;
         if count > MAX_PAYLOADS as u128 {
-            return Err(io::Error::other("sequence exceeds 1,000,000 payloads"));
+            return Err(io::Error::other("sequence exceeds 100,000,000 payloads"));
         }
         let padded = |s: &str| s.len() > 1 && s.starts_with('0');
         let width = if padded(start) || padded(end) {
@@ -95,7 +98,7 @@ impl Payloads {
                 .ok_or_else(|| io::Error::other("Character-set product overflow"))?
         };
         if !(1..=MAX_PAYLOADS).contains(&count) {
-            return Err(io::Error::other("Generator exceeds 1,000,000 payloads"));
+            return Err(io::Error::other("Generator exceeds 100,000,000 payloads"));
         }
         Ok(Self::Generated {
             alphabet: Arc::new(chars),
@@ -211,31 +214,75 @@ impl Iterator for Payloads {
 }
 pub fn read_file(path: &Path) -> io::Result<Arc<Vec<String>>> {
     use std::io::Read;
+
     if !std::fs::metadata(path)?.is_file() {
         return Err(io::Error::other("wordlist is not a regular file"));
     }
+
     let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+
+    if !metadata.is_file() {
         return Err(io::Error::other("wordlist is not a regular file"));
     }
-    let mut bytes = Vec::new();
-    file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err(io::Error::other("wordlist exceeds 16 MiB"));
+
+    if metadata.len() > WORDLIST_MAX_SIZE as u64 {
+        return Err(io::Error::other("wordlist exceeds 1 GiB"));
     }
-    let text =
-        String::from_utf8(bytes).map_err(|_| io::Error::other("wordlist must be UTF-8 text"))?;
+
+    let mut bytes = Vec::new();
+
+    // Read at most WORDLIST_MAX_SIZE + 1 bytes
+    file.take(WORDLIST_MAX_SIZE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+
+    if bytes.len() > WORDLIST_MAX_SIZE {
+        return Err(io::Error::other("wordlist exceeds 1 GiB"));
+    }
+
+    // Remove an optional UTF-8 BOM
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+
     let mut lines = Vec::new();
-    for line in text.strip_prefix('\u{feff}').unwrap_or(&text).lines() {
-        if line.len() > 4096 || lines.len() >= MAX_PAYLOADS {
+    let mut start = 0;
+
+    // Split by newline at the byte level
+    while start < bytes.len() {
+        let newline = bytes[start..].iter().position(|&b| b == b'\n');
+
+        let end = newline.map_or(bytes.len(), |n| start + n);
+
+        let mut raw_line = &bytes[start..end];
+
+        // Match str::lines() behavior for CRLF.
+        if newline.is_some() {
+            raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        }
+
+        // Enforce the line-size limit, including invalid UTF-8 lines
+        if raw_line.len() > 4096 {
             return Err(io::Error::other(
                 "wordlist exceeds line count or 4 KiB per-line limit",
             ));
         }
-        lines.push(line.to_owned());
+
+        // Ignore lines containing invalid UTF-8.
+        if let Ok(line) = std::str::from_utf8(raw_line) {
+            if lines.len() >= MAX_PAYLOADS {
+                return Err(io::Error::other(
+                    "wordlist exceeds line count or 4 KiB per-line limit",
+                ));
+            }
+
+            lines.push(line.to_owned());
+        }
+
+        start = newline.map_or(bytes.len(), |_| end + 1);
     }
+
     let values = Arc::new(lines);
     Payloads::lines(values.clone())?;
+
     Ok(values)
 }
 pub enum FileAction {
