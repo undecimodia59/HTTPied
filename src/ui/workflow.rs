@@ -119,7 +119,8 @@ impl Tool {
 }
 pub(super) struct Workflow {
     pub tab: Tab,
-    pub trust_ready: bool,
+    /// Project CA pin for the launched browser; empty until a project is open.
+    pub ca_spki: String,
     pub listener_ready: bool,
     pub variables: Vec<crate::state::Variable>,
     pub scope: Vec<crate::state::ScopeRule>,
@@ -179,7 +180,7 @@ impl Workflow {
     ) -> Self {
         Self {
             tab: Tab::History,
-            trust_ready: false,
+            ca_spki: String::new(),
             listener_ready: false,
             variables: Vec::new(),
             scope: Vec::new(),
@@ -439,9 +440,8 @@ impl Workflow {
             self.message = "The proxy listener is not ready. Check the listener status.".into();
             return;
         }
-        if !self.trust_ready {
-            self.message =
-                "HTTPS certificate setup is not ready. See Settings / Certificates.".into();
+        if self.ca_spki.is_empty() {
+            self.message = "Open a project first; its CA is needed for HTTPS.".into();
             return;
         }
 
@@ -453,6 +453,7 @@ impl Workflow {
             executable: self.settings.browser.clone(),
             proxy: self.listen,
             url: self.settings.browser_url.clone(),
+            ca_spki: self.ca_spki.clone(),
         }) {
             Ok(()) => self.browser_status = "Launching…".into(),
             Err(error) => self.browser_status = error.to_string(),
@@ -698,11 +699,23 @@ impl Workflow {
                 "Intercept: OFF"
             };
             if ui
-                .add(egui::Button::new(label).fill(if enabled {
-                    egui::Color32::from_rgb(49, 65, 87)
+                .add(
+                    egui::Button::new(if enabled {
+                        egui::RichText::new(label).color(WARN).strong()
+                    } else {
+                        egui::RichText::new(label)
+                    })
+                    .fill(if enabled {
+                        egui::Color32::from_rgb(74, 58, 32)
+                    } else {
+                        SURFACE
+                    }),
+                )
+                .on_hover_text(if enabled {
+                    "Click to let all traffic flow"
                 } else {
-                    SURFACE
-                }))
+                    "Click to pause matching requests here"
+                })
                 .clicked()
             {
                 self.control.set_enabled(!enabled);
@@ -1358,14 +1371,14 @@ impl Workflow {
         ui.weak("Use Open browser in the application header to start the isolated browser.");
         ui.label(&self.browser_status);
         ui.label(format!("Proxy: http://{}", self.listen));
-        ui.label(if self.trust_ready {
-            "HTTPS certificate setup is ready."
+        ui.label(if self.ca_spki.is_empty() {
+            "HTTPS interception starts when a project is open."
         } else {
-            "HTTPS certificate setup is pending or failed; see Certificates."
+            "HTTPS interception is ready: this browser accepts the project CA."
         });
         ui.collapsing("Browser details", |ui| {
             ui.label("Uses an isolated temporary profile; your normal profile is not changed.");
-            ui.label("Certificate verification and the browser sandbox remain enabled.");
+            ui.label("The sandbox stays enabled. Only this project's CA is accepted, by public key, and only in this profile; nothing is added to the system trust store.");
             ui.label("Install Chromium/Chrome separately, or specify its executable above.");
         });
     }
@@ -1399,22 +1412,55 @@ impl Spike {
         }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("HTTPied").size(17.0).strong());
-            muted(ui, &self.status);
-            if let Some((_,tab,_)) = &self.workflow.active {
-                let tab=*tab;
-                if ui.link("Execution running →").clicked(){self.workflow.tab=tab;}
+            if self.features.open {
+                ui.label(&self.features.state.name)
+                    .on_hover_text(&self.features.path);
+                if self.features.temporary {
+                    badge(ui, "Temporary · deleted on exit", WARN);
+                }
             }
-            if !self.workflow.held.is_empty() { ui.colored_label(WARN,format!("{} held",self.workflow.held.len())); }
+            muted(ui, &self.status);
+            // Paused traffic looks like a broken browser; keep the cause visible from every tab.
+            if self.workflow.control.enabled()
+                && ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("● Intercept on").color(WARN),
+                    ))
+                    .on_hover_text(
+                        "Matching requests pause until you forward them. Click to review.",
+                    )
+                    .clicked()
+            {
+                self.workflow.tab = Tab::Intercept;
+            }
+            if let Some((_, tab, _)) = &self.workflow.active {
+                let tab = *tab;
+                if ui.link("Execution running →").clicked() {
+                    self.workflow.tab = tab;
+                }
+            }
+            if !self.workflow.held.is_empty() {
+                ui.colored_label(WARN, format!("{} held", self.workflow.held.len()));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let browser_running=self.workflow.browser_status.starts_with("Browser started")||self.workflow.browser_status.starts_with("Browser already running");
+                let browser_running = self.workflow.browser_status.starts_with("Browser started")
+                    || self
+                        .workflow
+                        .browser_status
+                        .starts_with("Browser already running");
                 if browser_running {
-                    if ui.button("Stop browser").clicked()&&let Some(tx)=&self.workflow.browser_tx{let _=tx.try_send(browser::Action::Stop);}
+                    if ui.button("Stop browser").clicked()
+                        && let Some(tx) = &self.workflow.browser_tx
+                    {
+                        let _ = tx.try_send(browser::Action::Stop);
+                    }
                 } else if ui
                     .add_enabled(
-                        self.workflow.trust_ready && self.workflow.listener_ready,
-                        egui::Button::new("Open browser").fill(egui::Color32::from_rgb(46,99,172)),
+                        !self.workflow.ca_spki.is_empty() && self.workflow.listener_ready,
+                        egui::Button::new("Open browser")
+                            .fill(egui::Color32::from_rgb(46, 99, 172)),
                     )
-                    .on_disabled_hover_text("Waiting for the proxy listener and HTTPS certificate setup. See Settings / Certificates.")
+                    .on_disabled_hover_text("Waiting for the proxy listener and an open project.")
                     .clicked()
                 {
                     self.workflow.launch_browser();
@@ -1433,7 +1479,15 @@ impl Spike {
                 ),
                 (
                     Tab::History,
-                    format!("History  {}", self.history.entries.len()),
+                    // Saved captures, not just the rows kept in memory.
+                    format!(
+                        "History  {}",
+                        if self.features.open {
+                            self.features.total
+                        } else {
+                            self.history.entries.len() as u64
+                        }
+                    ),
                 ),
                 (Tab::Replay, "Replay".into()),
                 (Tab::Intruder, "Intruder".into()),

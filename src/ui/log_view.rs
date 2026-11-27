@@ -88,16 +88,16 @@ impl Spike {
                         .filter(|r| r.level == Level::Warning)
                         .count();
                     if errors > 0 {
-                        ui.weak(format!(
-                            "{errors} error{}",
-                            if errors == 1 { "" } else { "s" }
-                        ));
+                        ui.colored_label(
+                            ERROR,
+                            format!("{errors} error{}", if errors == 1 { "" } else { "s" }),
+                        );
                     }
                     if warnings > 0 {
-                        ui.weak(format!(
-                            "{warnings} warning{}",
-                            if warnings == 1 { "" } else { "s" }
-                        ));
+                        ui.colored_label(
+                            WARN,
+                            format!("{warnings} warning{}", if warnings == 1 { "" } else { "s" }),
+                        );
                     }
                     if self
                         .toast

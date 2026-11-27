@@ -42,7 +42,7 @@ pub struct WireExecution {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     Listening(std::net::SocketAddr),
-    /// Counts decrypted application bytes; TLS record bytes are not captured.
+    /// Only in projects saved by versions with the removed fixed-host TLS experiment.
     InterceptedTls {
         authority: String,
         uploaded: u64,

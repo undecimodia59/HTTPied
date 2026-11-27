@@ -51,15 +51,6 @@ impl Interception {
     pub fn enabled(&self) -> bool {
         *self.enabled.borrow()
     }
-    pub async fn pause(
-        &self,
-        authority: String,
-        request: Vec<u8>,
-    ) -> Result<Decision, &'static str> {
-        let destination = format!("http://{authority}");
-        self.pause_stage(authority, destination, request, false)
-            .await
-    }
     pub async fn pause_stage(
         &self,
         authority: String,

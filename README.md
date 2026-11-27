@@ -95,14 +95,20 @@ severity filters and repeat counts. History contains captured traffic, including
 Build both executables with `cargo build --locked --release --all-features`. The separate
 `httpied-debug` executable records DNS/TCP/TLS/HTTP2 phases and dependency traces to files.
 
-HTTPS interception is always enabled in the desktop app. Opening a project automatically
-installs its public CA into the current user's Chromium NSS store on Linux or Root store
-on Windows. Linux requires NSS `certutil` (`libnss3-tools` on Debian/Ubuntu,
-`mozilla-nss-tools` on openSUSE). **Settings → Certificates** shows setup status and errors.
-**Open browser** becomes available after certificate setup and the proxy listener are ready.
-Chromium's sandbox and certificate verification remain enabled; upstream certificates are
-verified using WebPKI roots. Browsers using a different certificate store need its public
-`ca.pem` imported there. Keep the project's `ca.key.pem` private.
+HTTPS interception is always enabled in the desktop app; every project has its own CA.
+Like Burp's built-in browser, **Open browser** trusts that CA without installing anything:
+Chromium is started with an isolated temporary profile and
+`--ignore-certificate-errors-spki-list` pinned to the project CA's public key, so only
+certificates HTTPied signs for this project are accepted, and only in that profile. Your
+system trust store and normal browser profile are not changed. The sandbox stays enabled and
+upstream certificates are verified using WebPKI roots.
+
+For other browsers or tools, import the project's public `ca.pem` there, or use
+**Settings → Certificates → Install for current user** (Linux NSS store via `certutil` from
+`libnss3-tools` / `mozilla-nss-tools`, or the Windows CurrentUser Root store). **Remove all
+HTTPied CAs** removes those entries, including CAs that older versions installed
+automatically on every project open. Keep `ca.key.pem` private: anyone with it can
+impersonate any site to a client that trusts the CA. Do not share it with project folders.
 
 ## Test locally
 
@@ -118,6 +124,9 @@ HTTP/CONNECT proxy is also available:
 ```sh
 cargo run --locked --release -- --headless --listen 127.0.0.1:8080
 ```
+
+Add `--ca-dir DIR` (with the `tls-spike` or `ui` feature) to decrypt HTTPS headlessly using
+the CA in `DIR`, created on first use; trust `DIR/ca.pem` in the client.
 
 The native executable is `target/release/httpied` on Linux and
 `target\release\httpied.exe` on Windows. Linux needs X11 or Wayland and OpenGL/EGL drivers.
@@ -165,7 +174,7 @@ python3 scripts/trust_smoke.py
 ```
 
 The native smoke requires Linux Xvfb, X11/XTest, D-Bus, xclip, NSS tools and ImageMagick.
-The trust smoke also requires Chromium and OpenSSL. Both use isolated test trust stores.
+The trust smoke (the optional user-store install) also requires Chromium and OpenSSL. Both use isolated test trust stores.
 [CI](.github/workflows/check.yml) defines Windows/Linux checks and build artifacts.
 Use `bash scripts/package-linux.sh` or `./scripts/package-windows.ps1` to create a
 local archive and checksum in `dist/`. Packages are unsigned; Windows runtime and

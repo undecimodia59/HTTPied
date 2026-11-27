@@ -282,3 +282,91 @@ async fn intruder_pause_and_concurrency_are_bounded_and_results_keep_payloads() 
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn rewrite_rules_reframe_changed_bodies_and_chunked_responses() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = origin.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap();
+            assert!(head.contains("Content-Length: 18\r\n"), "{head}");
+            let mut body = [0; 18];
+            stream.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"user=administrator");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let rule = |response, find: &str, replace: &str| RewriteRule {
+            enabled: true,
+            response,
+            host: "127.0.0.1".into(),
+            find: find.into(),
+            replace: replace.into(),
+        };
+        let policy = Policy {
+            rules: vec![rule(false, "alice", "administrator"), rule(true, "hello", "bye")],
+            ..Default::default()
+        };
+        let (_, policy) = watch::channel(Arc::new(policy));
+        let cfg = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            policy: Some(policy),
+            ..Config::default()
+        };
+        let listener = proxy::bind(&cfg).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (events, mut rx) = mpsc::channel(4);
+        let (stop, shutdown) = watch::channel(false);
+        let serving = tokio::spawn(proxy::serve(listener, cfg, events, shutdown));
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(
+                format!("POST http://{host}/login HTTP/1.1\r\nHost: {host}\r\nContent-Length: 10\r\n\r\nuser=alice")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("Content-Length: 3\r\n") && response.ends_with("\r\n\r\nbye"), "{response}");
+        assert!(!response.contains("Transfer-Encoding"));
+        let Event::Exchange(e) = rx.recv().await.unwrap() else {
+            panic!("expected exchange")
+        };
+        assert!(String::from_utf8_lossy(&e.original.0).ends_with("user=alice"));
+        stop.send(true).unwrap();
+        serving.await.unwrap().unwrap();
+        fixture.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn unmatched_rules_never_reject_large_messages() {
+    let policy = Policy {
+        rules: vec![RewriteRule {
+            enabled: true,
+            response: false,
+            host: "example.test".into(),
+            find: "absent".into(),
+            replace: "x".into(),
+        }],
+        ..Default::default()
+    };
+    let body = vec![b'a'; 200 * 1024];
+    let (out, changes) = policy
+        .rewrite("http://example.test/upload", &body, false)
+        .unwrap();
+    assert_eq!((out.len(), changes), (body.len(), 0));
+}

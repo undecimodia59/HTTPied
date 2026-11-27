@@ -5,9 +5,6 @@ pub mod proxy;
 #[cfg(feature = "ui")]
 pub mod ui;
 
-#[cfg(feature = "tls-spike")]
-pub mod tls;
-
 #[cfg(feature = "ui")]
 pub mod browser;
 pub mod control;

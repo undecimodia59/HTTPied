@@ -144,13 +144,13 @@ def main():
                             lib.XKeysymToKeycode.argtypes=[c.c_void_p,c.c_ulong];lib.XKeysymToKeycode.restype=c.c_uint
                             lib.XSetInputFocus.argtypes=[c.c_void_p,c.c_ulong,c.c_int,c.c_ulong]
                             lib.XSetInputFocus(display,window,2,0)
-                            startup_xtst.XTestFakeMotionEvent(display,-1,sx.value+300,sy.value+202,0)
+                            startup_xtst.XTestFakeMotionEvent(display,-1,sx.value+700,sy.value+161,0)
                             startup_xtst.XTestFakeButtonEvent(display,1,1,0);startup_xtst.XTestFakeButtonEvent(display,1,0,0);lib.XFlush(display);time.sleep(.15)
                             subprocess.run(["xclip","-display",display_name,"-selection","clipboard"],input=str(project_path).encode(),check=True,timeout=5)
                             for name,down in [("Control_L",1),("a",1),("a",0),("v",1),("v",0),("Control_L",0)]:
                                 startup_xtst.XTestFakeKeyEvent(display,lib.XKeysymToKeycode(display,lib.XStringToKeysym(name.encode())),down,0)
                             lib.XFlush(display);time.sleep(.15)
-                        startup_xtst.XTestFakeMotionEvent(display,-1,sx.value+(165 if not args.capture_only and not args.layout_only else 290),sy.value+250,0)
+                        startup_xtst.XTestFakeMotionEvent(display,-1,sx.value+(471 if not args.capture_only and not args.layout_only else 600),sy.value+244,0)
                         startup_xtst.XTestFakeButtonEvent(display,1,1,0);startup_xtst.XTestFakeButtonEvent(display,1,0,0)
                         lib.XFlush(display);started_project=True
                     if window and port:
@@ -329,6 +329,7 @@ def main():
                             after_wrap=subprocess.check_output(["xclip","-display",display_name,"-selection","clipboard","-o"],timeout=5).decode()
                             assert after_wrap==before_wrap,(before_wrap,after_wrap)
                             hotkey("comma");click(70,531);click(365,178);shot("followup-settings-wrap.png")
+                            click(60,466);time.sleep(.3);shot("settings-certificates.png")
                             # History's MIME search must show saved captures and transfer their executed request.
                             hotkey("1");paste(180,101,"javascript");time.sleep(.8);shot("glow-history-mime.png")
                             click(180,177);hotkey("r");time.sleep(.6);shot("glow-history-to-replay.png")
@@ -397,7 +398,7 @@ def main():
                     assert window,"reopened window missing"
                     lib.XTranslateCoordinates(display,window,lib.XDefaultRootWindow(display),0,0,c.byref(root_x),c.byref(root_y),c.byref(child))
                     lib.XSetInputFocus(display,window,2,0);time.sleep(.5)
-                    paste(300,202,str(project_path));click(55,250)
+                    paste(700,161,str(project_path));click(360,244)
                     limit=time.monotonic()+10
                     while time.monotonic()<limit:
                         log.seek(0)

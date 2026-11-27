@@ -9,7 +9,7 @@ fn main() {
     let status = httpied::trust::install(&project, Some(&home)).unwrap();
     println!(
         "{}",
-        serde_json::json!({"store":status.store,"fingerprint":status.fingerprint})
+        serde_json::json!({"store":status.store,"detail":status.detail})
     );
 }
 #[cfg(not(feature = "tls-spike"))]

@@ -14,9 +14,10 @@ static CONNECTION: AtomicU64 = AtomicU64::new(1);
 fn error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
-struct Prefix<'a> {
-    prefix: std::io::Cursor<Vec<u8>>,
-    socket: &'a mut dyn crate::Transport,
+/// Replays bytes already read (CONNECT trailing ClientHello, upgrade request) before the socket.
+pub(crate) struct Prefix<'a> {
+    pub(crate) prefix: std::io::Cursor<Vec<u8>>,
+    pub(crate) socket: &'a mut dyn crate::Transport,
 }
 impl AsyncRead for Prefix<'_> {
     fn poll_read(
@@ -283,7 +284,8 @@ pub async fn h2<T: crate::Transport>(
         .await
         .map_err(error)?;
     tracing::debug!(%authority,"downstream HTTP/2 handshake completed");
-    let first = std::sync::Arc::new(tokio::sync::Mutex::new(first));
+    let pool: std::sync::Arc<crate::proxy::Pool> =
+        std::sync::Arc::new(std::sync::Mutex::new(first.into_iter().collect()));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -291,11 +293,11 @@ pub async fn h2<T: crate::Transport>(
                 Some(Ok((request,mut respond)))=>{
                     if tasks.len()>=16{tracing::warn!(%authority,"HTTP/2 concurrent stream limit reached; resetting stream");respond.send_reset(h2::Reason::REFUSED_STREAM);continue;}
                     let span=tracing::info_span!("h2_stream",stream_id=request.body().stream_id().as_u32(),method=%request.method(),uri=%request.uri(),%authority);
-                    let cfg=cfg.clone();let authority=authority.clone();let first=first.clone();
+                    let cfg=cfg.clone();let authority=authority.clone();let pool=pool.clone();
                     tasks.spawn(async move{
                         let started=std::time::Instant::now();
                         tracing::debug!("HTTP/2 stream execution started");
-                        let result=h2_stream(request,&mut respond,&authority,&cfg,first).await;
+                        let result=h2_stream(request,&mut respond,&authority,&cfg,&pool).await;
                         if let Err(e)=result{tracing::warn!(elapsed_ms=started.elapsed().as_millis(),error_kind=?e.kind(),error_debug=?e,error=%e,"HTTP/2 stream failed; sending INTERNAL_ERROR reset");respond.send_reset(h2::Reason::INTERNAL_ERROR);let _=publish(&cfg,Event::Error(format!("HTTP/2 {authority}: {e}"))).await;}else{tracing::debug!(elapsed_ms=started.elapsed().as_millis(),"HTTP/2 stream execution completed");}
                     }.instrument(span));
                 },Some(Err(e))=>return Err(error(e)),None=>break,
@@ -313,7 +315,7 @@ async fn h2_stream(
     respond: &mut h2::server::SendResponse<Bytes>,
     authority: &str,
     cfg: &Config,
-    first: std::sync::Arc<tokio::sync::Mutex<Option<Box<dyn crate::Transport>>>>,
+    pool: &crate::proxy::Pool,
 ) -> io::Result<()> {
     let (parts, mut stream) = request.into_parts();
     let stream_id = stream.stream_id().as_u32();
@@ -401,16 +403,12 @@ async fn h2_stream(
     }
     wire.extend_from_slice(b"\r\n");
     wire.extend_from_slice(&body);
-    let upstream = first.lock().await.take();
-    tracing::debug!(
-        preconnected = upstream.is_some(),
-        request_bytes = wire.len(),
-        "HTTP/2 stream selecting upstream transport"
-    );
+    tracing::debug!(request_bytes = wire.len(), "HTTP/2 stream forwarding");
     let method = parts.method.to_string();
     let (mut sink, source) = tokio::io::duplex(64 * 1024);
     let execute = async {
-        let result = crate::proxy::execute_stream(wire, cfg, true, upstream, Some(&mut sink)).await;
+        let result =
+            crate::proxy::execute_stream(wire, cfg, true, Some(pool), Some(&mut sink)).await;
         let _ = sink.shutdown().await;
         result
     };
@@ -426,34 +424,6 @@ async fn h2_stream(
         tracing::debug!(cookie_fields, "HTTP/2 Cookie fields joined for HTTP/1.1");
     }
     publish(cfg, Event::Exchange(execution)).await
-}
-async fn adapter_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    limit: usize,
-    cfg: &Config,
-) -> io::Result<Vec<u8>> {
-    use tokio::io::AsyncBufReadExt;
-    let mut line = Vec::new();
-    loop {
-        let bytes = tokio::time::timeout(cfg.idle_timeout, reader.fill_buf())
-            .await
-            .map_err(error)??;
-        if bytes.is_empty() {
-            return Err(error("Incomplete HTTP/2 adapter response"));
-        }
-        let size = bytes
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(bytes.len(), |n| n + 1);
-        if line.len() + size > limit {
-            return Err(error("HTTP/2 adapter line limit exceeded"));
-        }
-        line.extend_from_slice(&bytes[..size]);
-        reader.consume(size);
-        if line.ends_with(b"\n") {
-            return Ok(line);
-        }
-    }
 }
 async fn h2_send(send: &mut h2::SendStream<Bytes>, bytes: &[u8], cfg: &Config) -> io::Result<()> {
     let mut rest = Bytes::copy_from_slice(bytes);
@@ -504,8 +474,12 @@ async fn h2_response(
     for _ in 0..16 {
         let mut head = Vec::new();
         loop {
-            let part =
-                adapter_line(&mut reader, cfg.max_header.saturating_sub(head.len()), cfg).await?;
+            let part = crate::response::line(
+                &mut reader,
+                cfg.max_header.saturating_sub(head.len()),
+                cfg.idle_timeout,
+            )
+            .await?;
             let end = part == b"\r\n";
             head.extend(part);
             if end {
@@ -570,7 +544,8 @@ async fn h2_response(
         }
         if chunked {
             loop {
-                let line = adapter_line(&mut reader, cfg.max_header, cfg).await?;
+                let line =
+                    crate::response::line(&mut reader, cfg.max_header, cfg.idle_timeout).await?;
                 let size = u64::from_str_radix(
                     std::str::from_utf8(&line)
                         .map_err(error)?
@@ -585,9 +560,12 @@ async fn h2_response(
                     let mut trailers = http::HeaderMap::new();
                     let mut size = 0;
                     loop {
-                        let line =
-                            adapter_line(&mut reader, cfg.max_header.saturating_sub(size), cfg)
-                                .await?;
+                        let line = crate::response::line(
+                            &mut reader,
+                            cfg.max_header.saturating_sub(size),
+                            cfg.idle_timeout,
+                        )
+                        .await?;
                         size += line.len();
                         if line == b"\r\n" {
                             break;

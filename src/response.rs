@@ -14,12 +14,14 @@ pub struct Capture {
     pub sent: Vec<u8>,
     pub notes: Vec<String>,
     pub held_ms: f64,
+    /// The origin left the connection open in a clean state for another request.
+    pub reusable: bool,
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-async fn line(
-    reader: &mut BufReader<&mut (dyn crate::Transport + '_)>,
+pub(crate) async fn line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
     limit: usize,
     idle: Duration,
 ) -> io::Result<Vec<u8>> {
@@ -95,15 +97,20 @@ impl Output<'_, '_> {
         target: &str,
         status: u16,
         mime: &str,
+        chunked: bool,
     ) -> io::Result<Vec<u8>> {
         if !self.deferred {
             return Ok(Vec::new());
         }
         let policy = self.policy.clone();
         let original = std::mem::take(&mut self.pending);
-        let (rewritten, changes) = policy
-            .rewrite(target, &original, true)
-            .map_err(io::Error::other)?;
+        // Rules match body text, which chunk framing can split; decode it first.
+        let (rewritten, changes) = if chunked && policy.has_response_rules() {
+            policy.rewrite(target, &repair(&original, method == "HEAD")?, true)
+        } else {
+            policy.rewrite(target, &original, true)
+        }
+        .map_err(io::Error::other)?;
         let mut sent = if changes > 0 {
             self.notes.push(format!(
                 "{changes} ordered response replacements before manual editing"
@@ -264,6 +271,7 @@ pub async fn read<'up, 'sink, 'flag>(
             return Err(invalid("unsupported response Transfer-Encoding"));
         }
         output.push(&head).await?;
+        let mut until_close = false;
         if method == "HEAD" || status == 204 || status == 304 {
         } else if transfer.is_some() {
             loop {
@@ -325,6 +333,7 @@ pub async fn read<'up, 'sink, 'flag>(
         } else if let Some(length) = length {
             output.exact(&mut reader, length).await?;
         } else {
+            until_close = true;
             let mut buf = [0; 16 * 1024];
             loop {
                 let n = timeout(cfg.idle_timeout, reader.read(&mut buf)).await??;
@@ -334,14 +343,26 @@ pub async fn read<'up, 'sink, 'flag>(
                 output.push(&buf[..n]).await?;
             }
         }
+        let reusable = !until_close
+            && response.version == Some(1)
+            && reader.buffer().is_empty()
+            && !response.headers.iter().any(|h| {
+                h.name.eq_ignore_ascii_case("connection")
+                    && h.value
+                        .split(|b| *b == b',')
+                        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"))
+            });
         let mime = response
             .headers
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case("content-type"))
             .map(|h| String::from_utf8_lossy(h.value).to_string())
             .unwrap_or_default();
-        let sent = output.finish(cfg, method, target, status, &mime).await?;
+        let sent = output
+            .finish(cfg, method, target, status, &mime, transfer.is_some())
+            .await?;
         return Ok(Capture {
+            reusable,
             sent,
             held_ms: output.held_ms,
             notes: output.notes,
@@ -355,7 +376,7 @@ pub async fn read<'up, 'sink, 'flag>(
     Err(invalid("too many informational responses"))
 }
 
-/// Reframe a manually edited response; encoded chunk framing must be preserved by forwarding original.
+/// Reframe a rewritten or edited response with an exact Content-Length; chunked bodies are decoded.
 pub fn repair(bytes: &[u8], head_only: bool) -> io::Result<Vec<u8>> {
     if bytes.len() > 128 * 1024 {
         return Err(invalid("Edited response exceeds 128 KiB"));
@@ -372,22 +393,29 @@ pub fn repair(bytes: &[u8], head_only: bool) -> io::Result<Vec<u8>> {
     let status = response
         .code
         .ok_or_else(|| invalid("Missing response status"))?;
-    if response
+    let chunked = match response
         .headers
         .iter()
-        .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
+        .find(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
     {
-        return Err(invalid(
-            "Chunked response editing is unavailable; forward original",
-        ));
-    }
-    let body = &bytes[end..];
+        None => false,
+        Some(h) if h.value.eq_ignore_ascii_case(b"chunked") => true,
+        Some(_) => return Err(invalid("Unsupported Transfer-Encoding in edited response")),
+    };
+    // HEAD/204/304 announce chunking but carry no body to decode.
+    let body = if chunked && end < bytes.len() {
+        std::borrow::Cow::Owned(
+            crate::decoding::unchunk(&bytes[end..], 128 * 1024).map_err(|e| invalid(&e))?,
+        )
+    } else {
+        std::borrow::Cow::Borrowed(&bytes[end..])
+    };
     if (head_only || status == 204 || status == 304 || status < 200) && !body.is_empty() {
         return Err(invalid("This response must not include a body"));
     }
     let mut out = format!("HTTP/1.1 {status} {}\r\n", response.reason.unwrap_or("")).into_bytes();
     for header in response.headers.iter() {
-        if ["content-length", "connection"]
+        if ["content-length", "connection", "transfer-encoding"]
             .iter()
             .any(|n| header.name.eq_ignore_ascii_case(n))
         {
@@ -412,6 +440,6 @@ pub fn repair(bytes: &[u8], head_only: bool) -> io::Result<Vec<u8>> {
         out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
     out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out.extend_from_slice(body);
+    out.extend_from_slice(&body);
     Ok(out)
 }

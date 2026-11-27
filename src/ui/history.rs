@@ -47,7 +47,7 @@ fn find(
     ui.horizontal(|ui| {
         let search = ui.add(
             egui::TextEdit::singleline(query)
-                .hint_text("Find in message")
+                .hint_text("Find")
                 .desired_width((ui.available_width() - 110.0).clamp(100.0, 220.0))
                 .char_limit(256),
         );
@@ -55,7 +55,7 @@ fn find(
             *next = 0;
         }
         if ui
-            .add_enabled(!query.is_empty(), egui::Button::new("Next"))
+            .add_enabled(!query.is_empty(), egui::Button::new("Next match"))
             .clicked()
             || (search.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
         {
@@ -232,6 +232,7 @@ impl Spike {
             .default_size(width * self.inspect.ratio)
             .size_range(200.0..=(width - 240.0).max(200.0))
             .show(ui, |ui| {
+                let editor = egui::Id::new(("history-request", id));
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("history-request-kind")
                         .selected_text(if self.inspect.original {
@@ -251,9 +252,8 @@ impl Spike {
                                 "Original request",
                             );
                         });
+                    syntax::wrap_control(ui, editor);
                 });
-                let editor = egui::Id::new(("history-request", id));
-                syntax::wrap_control(ui, editor);
                 syntax::register_request(ui, editor, Some(self.inspect.source.clone()));
                 syntax::register_scope(ui, editor, Some(&url));
                 let jump = find(
@@ -303,10 +303,10 @@ impl Spike {
                     if changed_response {
                         ui.checkbox(&mut self.inspect.sent, "Sent response");
                     }
+                    syntax::wrap_control(ui, egui::Id::new(("history-response", id)));
                 });
                 let editor = egui::Id::new(("history-response", id));
                 syntax::register_scope(ui, editor, Some(&url));
-                syntax::wrap_control(ui, editor);
                 let jump = find(
                     ui,
                     editor,

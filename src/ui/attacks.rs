@@ -727,7 +727,7 @@ impl Spike {
                         assessment,
                     ];
                     let mut x = rect.left();
-                    for ((_, span), value) in columns.iter().zip(&values) {
+                    for (column, ((_, span), value)) in columns.iter().zip(&values).enumerate() {
                         let cell = egui::Rect::from_min_size(
                             egui::pos2(x, rect.top()),
                             egui::vec2(*span, rect.height()),
@@ -739,10 +739,12 @@ impl Spike {
                                 egui::Align2::LEFT_CENTER,
                                 value,
                                 egui::FontId::monospace(12.0),
-                                if record.error.is_empty() {
-                                    ui.visuals().text_color()
-                                } else {
+                                if !record.error.is_empty() {
                                     ERROR
+                                } else if column == 2 {
+                                    status_color(record.status, ui.visuals().text_color())
+                                } else {
+                                    ui.visuals().text_color()
                                 },
                             );
                         x += span;

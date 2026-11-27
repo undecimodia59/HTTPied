@@ -52,3 +52,69 @@ async fn split_http2_cookies_reach_strict_http1_origin_as_one_field() {
         }
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn http2_streams_reuse_one_keep_alive_upstream_connection() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        // The only upstream is this preconnected plain socket: any new connection would need TLS
+        // to a plain listener and fail, so success means every stream reused it.
+        let upstream = TcpStream::connect(&authority).await.unwrap();
+        let fixture = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for index in 0..3 {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                assert!(
+                    !String::from_utf8_lossy(&head)
+                        .to_lowercase()
+                        .contains("connection: close")
+                );
+                let body = format!("r{index}");
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{body}").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (events, mut captured) = mpsc::channel(4);
+        let cfg = Config {
+            events: Some(events),
+            ..Default::default()
+        };
+        let serving = tokio::spawn(httpied::protocols::h2(
+            server,
+            authority.clone(),
+            cfg,
+            Some(Box::new(upstream)),
+        ));
+        let (mut sender, driver) = h2::client::handshake(client).await.unwrap();
+        let driver = tokio::spawn(driver);
+        for index in 0..3 {
+            let request = http::Request::builder()
+                .uri(format!("https://{authority}/{index}"))
+                .body(())
+                .unwrap();
+            let (response, _) = sender.send_request(request, true).unwrap();
+            let mut body = response.await.unwrap().into_body();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.data().await {
+                bytes.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(bytes, format!("r{index}").as_bytes());
+            assert!(matches!(captured.recv().await.unwrap(), Event::Exchange(_)));
+        }
+        fixture.await.unwrap();
+        drop(sender);
+        driver.abort();
+        serving.abort();
+    })
+    .await
+    .unwrap();
+}

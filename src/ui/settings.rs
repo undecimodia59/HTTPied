@@ -327,24 +327,22 @@ impl Spike {
         if self.features.trust_pending {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Installing the project CA for this user…");
+                ui.label("Updating the current user's trust store…");
             });
         } else {
             match &self.features.trust_status {
                 Some(Ok(status)) => {
-                    ui.label("HTTPS interception is ready.");
                     ui.label(format!("Trust store: {}", status.store));
-                    ui.monospace(format!("SHA-256: {}", status.fingerprint));
+                    ui.monospace(&status.detail);
                 }
                 Some(Err(error)) => {
                     ui.colored_label(ERROR, error);
                 }
-                None => {
-                    ui.label("Certificate setup has not completed.");
-                }
+                None => {}
             }
         }
-        ui.weak("The public CA is installed for the current user. Upstream certificates are still verified.");
+        ui.label("HTTPS interception works in Open browser without installing anything: that browser accepts this project's CA by public key, only in its temporary profile.");
+        ui.weak("For other browsers or tools, import ca.pem there, or install it for the current user below. Anyone with ca.key.pem can impersonate sites to a browser that trusts this CA. Upstream certificates are always verified.");
         let path = std::path::Path::new(&self.features.path).join("ca.pem");
         ui.horizontal(|ui| {
             if ui.button("Copy public CA path").clicked() {
@@ -353,11 +351,23 @@ impl Spike {
             if ui
                 .add_enabled(
                     !self.features.trust_pending,
-                    egui::Button::new("Run setup again"),
+                    egui::Button::new("Install for current user"),
                 )
                 .clicked()
             {
-                self.install_trust();
+                self.install_trust(false);
+            }
+            if ui
+                .add_enabled(
+                    !self.features.trust_pending,
+                    egui::Button::new("Remove all HTTPied CAs"),
+                )
+                .on_hover_text(
+                    "Also removes CAs that older HTTPied versions installed automatically.",
+                )
+                .clicked()
+            {
+                self.install_trust(true);
             }
         });
     }

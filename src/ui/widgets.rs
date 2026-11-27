@@ -73,6 +73,14 @@ pub fn card() -> egui::Frame {
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.label(RichText::new(text).color(color).size(12.0));
 }
+/// Client and server errors stand out in every result table; other statuses stay plain.
+pub fn status_color(status: u16, normal: Color32) -> Color32 {
+    match status {
+        400..=499 => WARN,
+        500..=599 => ERROR,
+        _ => normal,
+    }
+}
 pub fn muted(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(RichText::new(text.into()).color(MUTED).size(12.0));
 }

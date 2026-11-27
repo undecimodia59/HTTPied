@@ -16,6 +16,8 @@ use tokio_rustls::{
 pub struct Authority {
     issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
     pub certificate: CertificateDer<'static>,
+    /// Base64 SHA-256 of the CA public key, for Chromium's `--ignore-certificate-errors-spki-list`.
+    pub spki: String,
     leaves: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
     connector: TlsConnector,
 }
@@ -26,6 +28,20 @@ impl std::fmt::Debug for Authority {
 }
 fn error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
+}
+fn client_config(roots: rustls::RootCertStore) -> io::Result<rustls::ClientConfig> {
+    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(error)?
+    .with_root_certificates(roots)
+    .with_no_client_auth())
+}
+fn public_roots() -> rustls::RootCertStore {
+    rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    }
 }
 async fn connect_logged(
     connector: &TlsConnector,
@@ -95,25 +111,21 @@ impl Authority {
             std::fs::write(path.join("ca.pem"), certificate.pem())?;
             (rcgen::Issuer::new(params, key), certificate.der().clone())
         };
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        Self::with_roots(issuer, certificate, roots)
+        Self::with_roots(issuer, certificate, public_roots())
     }
     pub fn with_roots(
         issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
         certificate: CertificateDer<'static>,
         roots: rustls::RootCertStore,
     ) -> io::Result<Self> {
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(error)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        use base64::Engine;
+        use rcgen::PublicKeyData;
+        use sha2::Digest;
+        let mut config = client_config(roots)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
+            spki: base64::engine::general_purpose::STANDARD
+                .encode(sha2::Sha256::digest(issuer.key().subject_public_key_info())),
             issuer,
             certificate,
             leaves: Mutex::new(HashMap::new()),
@@ -139,8 +151,9 @@ impl Authority {
             .with_safe_default_protocol_versions()
             .map_err(error)?
             .with_no_client_auth()
+            // The CA travels in the chain so Chromium can match its pinned public key.
             .with_single_cert(
-                vec![leaf.der().clone()],
+                vec![leaf.der().clone(), authority.certificate.clone()],
                 PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
             )
             .map_err(error)?;
@@ -168,22 +181,31 @@ impl Authority {
         stream: tokio::net::TcpStream,
         deadline: Duration,
     ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(error)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        connect_logged(
-            &TlsConnector::from(Arc::new(config)),
-            host,
-            stream,
-            deadline,
-        )
-        .await
+        static CONNECTOR: std::sync::OnceLock<TlsConnector> = std::sync::OnceLock::new();
+        let connector = CONNECTOR.get_or_init(|| {
+            TlsConnector::from(Arc::new(
+                client_config(public_roots()).expect("ring supports TLS 1.2/1.3"),
+            ))
+        });
+        connect_logged(connector, host, stream, deadline).await
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spki_pin_hashes_the_ca_certificates_public_key_and_survives_reopen() {
+        use base64::Engine;
+        use rcgen::PublicKeyData;
+        use sha2::Digest;
+        let dir = std::env::temp_dir().join(format!("httpied-spki-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let created = super::Authority::open(&dir).unwrap();
+        let spki = created.issuer.key().subject_public_key_info();
+        // Chromium hashes the SubjectPublicKeyInfo exactly as it appears in the certificate.
+        assert!(created.certificate.windows(spki.len()).any(|w| w == spki));
+        let pin = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&spki));
+        assert_eq!(created.spki, pin);
+        assert_eq!(super::Authority::open(&dir).unwrap().spki, pin);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
